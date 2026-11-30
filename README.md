@@ -12,3 +12,8 @@ Scripts and analyses used for macaque paper
 5. Gene segment confirmation by raw reads, available at: https://github.com/B-P-R-C/gene_confirmation_via_raw_reads
 6. Figure_scripts - all scripts use VDJ-Insights formatted tables as input.
    Phylogenetic-tree-script and CDR1 and CDR2 identification using ANARCII (https://github.com/oxpig/ANARCII)
+
+# Citation
+If you use this data, please cite:
+Ott et al, 2026
+

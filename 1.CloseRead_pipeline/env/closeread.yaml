@@ -1,0 +1,41 @@
+name: closeread
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  # Core runtime
+  - python=3.10
+  - pip
+
+  # Plotting
+  - matplotlib=3.8.*         # plotting backend
+  - seaborn=0.13.*           # nicer plots
+  - pandas=2.2.*             # data frames
+  - numpy=1.26.*             # array ops
+
+  # BAM / FASTA + intervals used by pipeline and plots
+  - pysam=0.22.*             # BAM/CIGAR parsing
+  - biopython=1.84
+  - intervaltree=3.1.*
+
+  # CLI tools the pipeline may call (safe to include; tiny)
+  - samtools>=1.20           # mpileup etc.
+  - bedtools>=2.31
+  - seqtk
+  - seqkit
+
+  # Optional: PDF output used by some report scripts
+  - fpdf=1.7.*
+
+  # Needed by alignment_visuals.py (hap1-vs-hap2 alignment + similarity plots)
+  - mafft
+
+  # Only needed by Extract_fasta.py's --excel option (Excel -> BED6 annotations).
+  # Uncomment if you plan to pass --excel; pandas.read_excel needs an engine for .xlsx.
+  # - openpyxl
+
+  # Install CloseRead from GitHub
+  - pip:
+      - git+https://github.com/applied-phylo-lab/CloseRead_ig-assembly-eval@main
+

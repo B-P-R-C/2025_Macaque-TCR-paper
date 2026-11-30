@@ -1,0 +1,119 @@
+default:
+  TR:
+    FLANKING_GENES:
+      TRA:
+        - SALL2
+        - DAD1
+      TRB:
+        - MGAM
+        - EPHB6
+      TRG:
+        - AMPH
+        - STARD3NL
+  IG:
+    FLANKING_GENES:
+      IGH:
+        - TMEM121
+        - "-"
+      IGK:
+        - RPIA
+        - PAX8
+      IGL:
+        - RSPH14
+        - TOP3B
+
+Macaca_mulatta:
+  TR:
+    FLANKING_GENES:
+      TRA:
+        - OR10G3
+        - DAD1
+      TRB:
+        - MOXD2
+        - EPHB6
+      TRG:
+        - AMPH
+        - STARD3NL
+  IG:
+     FLANKING_GENES:
+       IGH:
+         - TMEM121
+         - "-"
+       IGK:
+         - PAX8
+         - RPIA
+       IGL:
+         - RSPH14
+         - TOP3B
+
+Macaca_fascicularis:
+  TR:
+    FLANKING_GENES:
+      TRA:
+        - SALL2
+        - DAD1
+      TRB:
+        - MGAM
+        - EPHB6
+      TRG:
+        - AMPH
+        - STARD3NL
+  IG:
+     FLANKING_GENES:
+       IGH:
+         - TMEM121
+         - "-"
+       IGK:
+         - PAX8
+         - RPIA
+       IGL:
+         - RSPH14
+         - TOP3B
+
+Mus_musculus:
+  TR:
+    FLANKING_GENES:
+      TRA:
+        - SALL2
+        - DAD1
+      TRB:
+        - MOXD2
+        - EPHB6
+      TRG:
+        - AMPH
+        - STARD3NL
+  IG:
+    FLANKING_GENES:
+      IGH:
+        - TMEM121
+        - "-"
+      IGK:
+        - Tacstd2
+        - RPIA
+      IGL:
+        - Hira
+        - Or2m12
+
+Homo_sapiens:
+  TR:
+    FLANKING_GENES:
+      TRA:
+        - OR10G3
+        - DAD1
+      TRB:
+        - MOXD2P
+        - EPHB6
+      TRG:
+        - STARD3NL
+        - AMPH
+  IG:
+    FLANKING_GENES:
+      IGH:
+        - TMEM121
+        - "-"
+      IGK:
+        - RPIA
+        - LSP1P4
+      IGL:
+        - RSPH14
+        - TOP3B

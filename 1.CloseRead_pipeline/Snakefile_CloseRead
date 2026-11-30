@@ -1,0 +1,576 @@
+# =============================================================================
+# Macaque IG/TR assembly-evaluation pipeline
+# =============================================================================
+# Overview of the pipeline (in run order):
+#   1. animal_ref            - build per-sample hap1/hap2 FASTAs (canonical
+#                               headers) + a merged {id}_haps.fasta
+#   2. extract_flanking_regions - (runs ONCE across all samples) locate
+#                                the flanking-gene panel on every {id}_haps
+#                                FASTA and write region_coordinates.tsv
+#   3. make_customIG           - (runs ONCE across all samples) turn that
+#                                TSV into the per-sample customIG files
+#                                CloseRead reads via --customIG
+#   4. extract_locus_fasta     - (per sample) cut exact per-(hap,region)
+#                                FASTAs from {id}_haps.fasta using that
+#                                sample's customIG coordinates
+#   5. make_alignment_visuals  - (runs ONCE across all samples) align hap1
+#                                vs hap2 per region with MAFFT and plot a
+#                                similarity heat-bar per (sample, region)
+#   6. link_assemblies         - expose the hap FASTAs under the filenames/
+#                                paths CloseRead expects, with .fai indexes
+#   7. map_and_sort /
+#      map_and_sort_primary_only - map raw reads (pacbio/nanopore) to the
+#                                merged haps FASTA, sort + index the BAM
+#                                (ONT skips the full merged BAM entirely -
+#                                see PRIMARY_ONLY_TECHS)
+#   8. make_primary_bam        - filter to primary alignments only (only for
+#                                techs NOT in PRIMARY_ONLY_TECHS)
+#   9. run_closeread           - run CloseRead + its plots, gated on the BAMs,
+#                                assemblies, AND the matching customIG file
+#
+# =============================================================================
+
+
+# ================== IMPORTS (kept at the very top: settings below need them) ==================
+import glob, os, re
+from pathlib import Path
+
+# ================== USER SETTINGS (edit here, and ONLY here) ==================
+# --------------------------------------------------------------------------
+# Sample list
+# --------------------------------------------------------------------------
+# Historical sample sets from previous runs, kept for reference/reuse - not
+# executed unless uncommented and assigned to IDS below.
+IDS = ["id1","id2", "id3"] #add the ids of your macaques
+
+ALLOWED_TECHS = {"pacbio", "nanopore"}      # which sequencing techs to process: "pacbio" and/or "nanopore"
+THREADS       = 15               # mapping / sorting / flanking-region threads
+RUN_CLOSEREAD = True            # True: run CloseRead + plots; False: stop after BAMs/assemblies
+INDEX_KIND    = "CSI"           # "CSI" (recommended, handles large contigs) or "BAI"
+
+# --------------------------------------------------------------------------
+# Raw input locations
+# --------------------------------------------------------------------------
+HOME_DIR = "/path/to/run/dir" #run directory (of closeread)
+BASIS = "/path/to/raw-read/base"     # root for raw reads (fastq.gz) 
+BASER = "/path/to/assemblies/scaffolds"  # root for input hap assemblies, I used scaffolds to do this.
+
+# --------------------------------------------------------------------------
+# Filename patterns for raw inputs
+# --------------------------------------------------------------------------
+# Raw reads: {BASIS}/{id}/{tech}/{id}_{tech}_{suffix}.fastq.gz -> This is my folder structure, but you can change it.
+# Per individual there should be one file for ONT and one for pacbio containing the raw reads.
+RAW_FASTQ_SUFFIX  = "5000"    
+RAW_FASTQ_PATTERN = BASIS + "/{id}/{tech}/{id}_{tech}_" + RAW_FASTQ_SUFFIX + ".fastq.gz"
+
+# Input hap assemblies: pick the pattern matching your current data layout.
+# Only ONE HAP1_PATTERN/HAP2_PATTERN pair should be active at a time.
+HAP1_PATTERN = BASER + "/{id}_PB_hap1.fasta"
+HAP2_PATTERN = BASER + "/{id}_PB_hap2.fasta"
+
+# --------------------------------------------------------------------------
+# Where the pipeline writes its outputs
+# --------------------------------------------------------------------------
+HAPS_DIR = HOME_DIR + "/haps"           # canonical per-sample haps + merged FASTAs
+ALN_DIR  = HOME_DIR + "/aligned_bam"              # BAMs, in {id}_{tech}/ subfolders
+CLOSEREAD_FASTQ_DIRNAME = "raw_reads"             # relative to HOME_DIR
+CUSTOMIG_DIR = HOME_DIR + "/customIG"             # per-sample customIG files for CloseRead
+
+# --------------------------------------------------------------------------
+# Flanking-region extraction & customIG generation
+# --------------------------------------------------------------------------
+# Where the two helper scripts live. Defaults to the same folder as this
+# Snakefile - change if you keep them elsewhere (e.g. a "scripts/" folder).
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(workflow.snakefile))
+
+FLANKING_SCRIPT   = SCRIPTS_DIR + "/Extracting_flanking-regions.py"
+CUSTOMIG_SCRIPT   = SCRIPTS_DIR + "/make_customIG_macaque.py"
+FLANKING_YAML     = SCRIPTS_DIR + "/flanking_genes.yaml"   # region/gene definitions
+# I would recommend rhesus flanking genes. Although cynomolgus is also a option, within the NCBI less genes are known in the cynomolgus macaque. This results in a somewhat broader region for the TRA and TRB region. Also the regions are in that case not consistent between the species. 
+FLANKING_SPECIES  = "Macaca mulatta"  
+FLANKING_THREADS  = THREADS                                # minimap2 threads for the flanking-gene mapping step
+REGION_TSV_NAME   = "region_coordinates.tsv"               # written next to Extracting_flanking-regions.py itself
+FLANKING_FASTA    = None    # optional: path to a prebuilt all_genes.fna to skip NCBI downloads entirely
+
+
+# --------------------------------------------------------------------------
+# Per-locus FASTA extraction & hap1-vs-hap2 alignment visuals (follow-up steps)
+# --------------------------------------------------------------------------
+RUN_LOCUS_ANALYSIS = True    # True: run Extract_fasta.py + alignment_visuals.py after customIG is built
+LOCUS_FASTA_SCRIPT  = SCRIPTS_DIR + "/Extract_fasta.py"
+ALIGN_VIS_SCRIPT    = SCRIPTS_DIR + "/alignment_visuals.py"
+LOCUS_FASTA_TECH_TAG = "pacbio"   # subfolder tag: {id}_{tech_tag}/{id}_exact - matches both scripts' defaults
+LOCUS_FASTA_EXCEL   = []          # optional list of Excel annotation files (passed as repeated --excel)
+ALIGN_VIS_BIN_SIZE  = 500         # bp per bin for the similarity heat-bar plots
+
+# ============================================================================
+
+
+# ================== HELPERS ==================
+SAMPLES = IDS
+
+# derived
+INDEX_EXT = "csi" if INDEX_KIND.upper() == "CSI" else "bai"
+
+def targets_for_samples(samples):
+    """Return (sample_id, tech) pairs for which the raw fastq actually exists on disk."""
+    T = []
+    for sid in samples:
+        for tech in ALLOWED_TECHS:  # "pacbio" | "nanopore"
+            fq = RAW_FASTQ_PATTERN.format(id=sid, tech=tech)
+            if Path(fq).exists():
+                T.append((sid, tech))
+    return T
+
+
+TARGETS = targets_for_samples(SAMPLES)
+
+# Ensure every directory CloseRead needs up front, so a fresh run never
+# fails just because a folder is missing. Per CloseRead's documented
+# directory structure (github.com/applied-phylo-lab/CloseRead_ig-assembly-eval#directory-structure),
+# $HOME needs: assemblies/, $fastqdir/, aligned_bam/, errorStats/, errorPlots/,
+# and logs/. (igGene/ and gene_position/ are only needed when using
+# --igdetective_home instead of --customIG, so they're skipped here.)
+for d in (
+    HOME_DIR,
+    ALN_DIR,                                    # aligned_bam/
+    HAPS_DIR,                                   # our own canonical hap FASTAs (not part of CloseRead's own layout)
+    f"{HOME_DIR}/assemblies",                   # assemblies/
+    f"{HOME_DIR}/{CLOSEREAD_FASTQ_DIRNAME}",    # $fastqdir/ (raw_reads/) -> for dummy fq reads
+    f"{HOME_DIR}/errorStats",                   # closeread-pipeline intermediate stats
+    f"{HOME_DIR}/errorPlots",                   # closeread-plot final visualizations
+    f"{HOME_DIR}/logs",                         # CloseRead's own internal logs
+    f"{HOME_DIR}/closeread_logs",                # our Snakemake rule's per-sample logs (see run_closeread)
+    f"{HOME_DIR}/closeread_done",                # our own .ok marker files (see run_closeread)
+    CUSTOMIG_DIR,                                # per-sample customIG files
+):
+    Path(d).mkdir(parents=True, exist_ok=True)
+
+# ================== TARGET FILE LISTS ==================
+REFS = [f"{HAPS_DIR}/{sid}_haps.fasta" for sid in SAMPLES]                     # merged per-sample haps FASTAs
+ASMS = [
+    f"{HOME_DIR}/assemblies/{sid}_{tech}.{ext}.fasta.fai"
+    for sid, tech in TARGETS for ext in ("merged", "pri", "alt")
+]
+MAPS = [
+    f"{ALN_DIR}/{sid}_{tech}/{sid}_{tech}_merged_sorted.bam.{INDEX_EXT}"
+    for sid, tech in TARGETS
+]
+PRIMS = [
+    f"{ALN_DIR}/{sid}_{tech}/{sid}_{tech}_merged_sorted_primary.bam.{INDEX_EXT}"
+    for sid, tech in TARGETS
+] if RUN_CLOSEREAD else []
+CRDONE = [
+    f"{HOME_DIR}/closeread_done/{sid}_{tech}.ok" for sid, tech in TARGETS
+] if RUN_CLOSEREAD else []
+
+# Region-coordinate TSV: one file, produced once across the whole sample set.
+REGION_TSV = f"{SCRIPTS_DIR}/{REGION_TSV_NAME}"
+
+# customIG files - it generates a bit more files than needed, because previously I also ran CloseRead on nanopore reads.
+CUSTOMIG_OUT = (
+    [f"{CUSTOMIG_DIR}/{sid}_Combined.customIG.txt" for sid in SAMPLES]
+    + [f"{CUSTOMIG_DIR}/{sid}_{tech}.customIG.txt" for sid in SAMPLES for tech in ("pacbio", "nanopore")]
+) if RUN_CLOSEREAD else []
+
+#Extracting regions
+LOCUS_FASTA_DONE = [
+    f"{ALN_DIR}/{sid}_{LOCUS_FASTA_TECH_TAG}/{sid}_exact/.done" for sid in SAMPLES
+] if RUN_LOCUS_ANALYSIS else []
+
+#Alignment visuals
+ALIGN_VIS_DONE = [f"{ALN_DIR}/.alignment_visuals.done"] if RUN_LOCUS_ANALYSIS else []
+
+ALL_INPUTS = REFS + ASMS + MAPS + PRIMS + [REGION_TSV] + CUSTOMIG_OUT + CRDONE + LOCUS_FASTA_DONE + ALIGN_VIS_DONE
+
+rule all:
+    input: ALL_INPUTS
+
+# =============================================================================
+# ---- Build per-sample hap FASTAs with canonical headers + merged (hap1+hap2)
+# =============================================================================
+rule animal_ref:
+    """
+    Reads the raw hap1/hap2 assemblies (paths controlled by HAP1_PATTERN /
+    HAP2_PATTERN above), rewrites each contig header to
+    "{hap_tag}_{sample_id}_{chromosome}", and writes:
+      - {id}_hap1.fa / {id}_hap2.fa : per-haplotype FASTAs with clean headers
+      - {id}_haps.fasta             : hap1 + hap2 concatenated
+    This {id}_haps.fasta is what feeds both the mapping step below AND the
+    flanking-region extraction rule.
+    """
+    input:
+        hap1 = lambda w: HAP1_PATTERN.format(id=w.id),
+        hap2 = lambda w: HAP2_PATTERN.format(id=w.id),
+    output:
+        hap1b = HAPS_DIR + "/{id}_hap1.fa",
+        hap2b = HAPS_DIR + "/{id}_hap2.fa",
+        out   = HAPS_DIR + "/{id}_haps.fasta",
+    wildcard_constraints:
+        id="[^/]+"
+    run:
+        os.makedirs(os.path.dirname(output.out), exist_ok=True)
+        rx = re.compile(r'chr(?:0*([0-9]+)|([XYM]))', re.I)
+
+        def rewrite_headers(inp, outp, hap_tag, sample_id):
+            with open(inp) as fin, open(outp, "w") as fout:
+                for line in fin:
+                    if line.startswith(">"):
+                        s = line[1:].strip()
+                        m = rx.search(s)
+                        if m:
+                            num, sex = m.groups()
+                            chrname = f"chr{int(num)}" if num else f"chr{sex.upper()}"
+                        else:
+                            base = re.split(r'\s|\|', s)[0]
+                            base = re.sub(r'_RagTag.*$', '', base)
+                            base = re.sub(r'[^A-Za-z0-9]+', '_', base)
+                            chrname = base
+                        fout.write(f">{hap_tag}_{sample_id}_{chrname}\n")
+                    else:
+                        fout.write(line)
+
+        rewrite_headers(input.hap1, output.hap1b, "hap1", wildcards.id)
+        rewrite_headers(input.hap2, output.hap2b, "hap2", wildcards.id)
+
+        # merged = hap1 + hap2
+        with open(output.out, "wb") as fo:
+            for p in (output.hap1b, output.hap2b):
+                with open(p, "rb") as fi:
+                    fo.write(fi.read())
+
+
+# =============================================================================
+# Extract flanking-region coordinates across ALL samples at once
+# =============================================================================
+rule extract_flanking_regions:
+    """
+    Runs Extracting_flanking-regions.py ONCE across every {id}_haps.fasta
+    (and any {id}_hap1/{id}_hap2 pairs) under HAPS_DIR, exactly like the
+    manual invocation:
+        python Extracting_flanking-regions.py --assembly_dir HAPS_DIR \
+            --species FLANKING_SPECIES --yaml FLANKING_YAML --threads N
+
+    This is an aggregation rule (no wildcards): it depends on every sample's
+    merged haps FASTA (REFS) so Snakemake waits for animal_ref to finish for
+    the whole sample set before running it, and produces a single TSV that
+    make_customIG consumes next.
+    """
+    input:
+        haps   = REFS,
+        yaml   = FLANKING_YAML,
+        script = FLANKING_SCRIPT,
+    output:
+        tsv = REGION_TSV,
+    threads: FLANKING_THREADS
+    conda: "envs/minimap2.yaml"   # needs minimap2 on PATH; see note below re: biopython/pyyaml
+    params:
+        flanking_fasta_flag = (f'--flanking_fasta "{FLANKING_FASTA}"' if FLANKING_FASTA else ""),
+    shell:
+        r"""
+        set -euo pipefail
+        python "{input.script}" \
+          --assembly_dir "{HAPS_DIR}" \
+          --species "{FLANKING_SPECIES}" \
+          --yaml "{input.yaml}" \
+          --threads {threads} \
+          --tsv_name "{REGION_TSV_NAME}" \
+          {params.flanking_fasta_flag} \
+          --verbose
+        """
+# =============================================================================
+# Turn the region TSV into per-sample customIG files
+# =============================================================================
+rule make_customIG:
+    """
+    Runs make_customIG_macaque.py ONCE on the aggregated region TSV, exactly
+    like the manual invocation:
+        python make_customIG_macaque.py region_coordinates.tsv -o customIG/
+
+    Writes, for every sample seen in the TSV:
+      - {id}_Combined.customIG.txt
+      - {id}_pacbio.customIG.txt
+      - {id}_nanopore.customIG.txt
+    --overwrite is used so re-runs (triggered by a changed TSV) always
+    produce fresh files instead of silently keeping stale ones.
+    """
+    input:
+        tsv    = REGION_TSV,
+        script = CUSTOMIG_SCRIPT,
+    output:
+        combined = expand(CUSTOMIG_DIR + "/{id}_Combined.customIG.txt", id=SAMPLES),
+        per_tech = expand(CUSTOMIG_DIR + "/{id}_{tech}.customIG.txt", id=SAMPLES, tech=["pacbio", "nanopore"]),
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p "{CUSTOMIG_DIR}"
+        python "{input.script}" "{input.tsv}" -o "{CUSTOMIG_DIR}" --overwrite
+        """
+
+# =============================================================================
+# Exact per-locus FASTAs (hap1/hap2 x region) for one sample
+# =============================================================================
+rule extract_locus_fasta:
+    """
+    Runs Extract_fasta.py for ONE sample, cutting an exact FASTA per
+    (haplotype, region) pair found in its customIG coordinates - equivalent
+    to the manual invocation:
+        python Extract_fasta.py --id {id} \
+            --ref_fasta_tmpl {id}_haps.fasta --coords_tmpl {id}_Combined.customIG.txt \
+            --outdir_tmpl .../{id}_pacbio/{id}_exact [--excel ...]
+
+    Unlike extract_flanking_regions/make_customIG (which run once globally),
+    this runs per-sample because Extract_fasta.py's own --id interface and
+    per-sample output folder are already organized that way.
+
+    Output is a ".done" marker rather than every individual FASTA: which
+    (hap, region) pairs actually exist depends on the data - a region that
+    was never resolved for this sample in customIG simply won't have a
+    FASTA, and that's expected, not a rule failure.
+    """
+    input:
+        ref    = HAPS_DIR + "/{id}_haps.fasta",
+        coords = CUSTOMIG_DIR + "/{id}_Combined.customIG.txt",
+        script = LOCUS_FASTA_SCRIPT,
+    output:
+        done = ALN_DIR + "/{id}_" + LOCUS_FASTA_TECH_TAG + "/{id}_exact/.done"
+    wildcard_constraints:
+        id="[^/]+"
+    conda: "envs/closeread.yaml"   # needs pandas + samtools (+ openpyxl if using --excel)
+    params:
+        outdir = ALN_DIR + "/{id}_" + LOCUS_FASTA_TECH_TAG + "/{id}_exact",
+        excel_flags = " ".join(f'--excel "{p}"' for p in LOCUS_FASTA_EXCEL),
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p "{params.outdir}"
+        python "{input.script}" \
+          --id "{wildcards.id}" \
+          --ref_fasta_tmpl "{input.ref}" \
+          --coords_tmpl "{input.coords}" \
+          --outdir_tmpl "{params.outdir}" \
+          {params.excel_flags}
+        touch "{output.done}"
+        """
+
+# =============================================================================
+# Hap1-vs-hap2 alignment + similarity plots, across ALL samples
+# =============================================================================
+rule make_alignment_visuals:
+    """
+    Runs alignment_visuals.py ONCE across every sample's extracted locus
+    FASTAs (from extract_locus_fasta above): aligns hap1 vs hap2 per region
+    with MAFFT (orienting hap2 to hap1 first) and writes a similarity plot
+    (svg/pdf/png) per (sample, region) actually present.
+
+    This is an aggregation rule like extract_flanking_regions/make_customIG,
+    since alignment_visuals.py already auto-discovers every sample under
+    --aligned_bam_dir itself rather than taking a single --id.
+    """
+    input:
+        done_markers = LOCUS_FASTA_DONE,   # wait for every sample's locus FASTAs first
+        script = ALIGN_VIS_SCRIPT,
+    output:
+        done = ALN_DIR + "/.alignment_visuals.done"
+    threads: THREADS
+    conda: "envs/closeread.yaml"   # needs biopython, matplotlib, numpy; mafft must be on PATH (added to envs/closeread.yaml)
+    params:
+        bin_size = ALIGN_VIS_BIN_SIZE,
+    shell:
+        r"""
+        set -euo pipefail
+        python "{input.script}" \
+          --aligned_bam_dir "{ALN_DIR}" \
+          --tech_tag "{LOCUS_FASTA_TECH_TAG}" \
+          --bin_size {params.bin_size}
+        touch "{output.done}"
+        """
+
+# =============================================================================
+# ---- Link per-sample haps into CloseRead's expected per-species filenames
+# =============================================================================
+rule link_assemblies:
+    """
+    CloseRead expects assemblies named {id}_{tech}.{merged|pri|alt}.fasta with
+    .fai indexes alongside them. This links (or copies, if hardlinking isn't
+    possible) the canonical per-sample haps FASTAs into that naming scheme
+    without duplicating the underlying data where possible.
+    """
+    input:
+        hap1   = HAPS_DIR + "/{id}_hap1.fa",
+        hap2   = HAPS_DIR + "/{id}_hap2.fa",
+        merged = HAPS_DIR + "/{id}_haps.fasta",
+    output:
+        merged_fa  = HOME_DIR + "/assemblies/{id}_{tech}.merged.fasta",
+        pri_fa     = HOME_DIR + "/assemblies/{id}_{tech}.pri.fasta",
+        alt_fa     = HOME_DIR + "/assemblies/{id}_{tech}.alt.fasta",
+        merged_fai = HOME_DIR + "/assemblies/{id}_{tech}.merged.fasta.fai",
+        pri_fai    = HOME_DIR + "/assemblies/{id}_{tech}.pri.fasta.fai",
+        alt_fai    = HOME_DIR + "/assemblies/{id}_{tech}.alt.fasta.fai",
+    wildcard_constraints:
+        id="[^/]+", tech="pacbio"
+    conda: "envs/minimap2.yaml"
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p "{HOME_DIR}/assemblies"
+
+        link_or_copy() {{
+          src="$1"; dst="$2"
+          # 1) hardlink (ideal: zero extra space, same filesystem)
+          if ln -f "$src" "$dst" 2>/dev/null; then
+            echo "[OK] hardlinked: $dst"
+            return 0
+          fi
+          # 2) server-side clone/copy if available; else becomes normal copy
+          if cp --reflink=auto -f "$src" "$dst" 2>/dev/null; then
+            echo "[OK] reflink/clone or copy: $dst"
+            return 0
+          fi
+          # 3) final fallback: plain copy
+          cp -f "$src" "$dst"
+          echo "[WARN] plain copy for: $dst"
+        }}
+
+        link_or_copy "{input.merged}" "{output.merged_fa}"
+        link_or_copy "{input.hap1}"   "{output.pri_fa}"
+        link_or_copy "{input.hap2}"   "{output.alt_fa}"
+
+        # index so CloseRead finds .fai next to these filenames
+        samtools faidx "{output.merged_fa}"
+        samtools faidx "{output.pri_fa}"
+        samtools faidx "{output.alt_fa}"
+        """
+
+
+# =============================================================================
+# ---- Map -> sort -> index (CSI/BAI); minimap2 reads .gz directly
+# =============================================================================
+rule map_and_sort:
+    """Align raw reads (pacbio -> map-hifi, nanopore -> map-ont) to the merged haps FASTA, sort, and index."""
+    input:
+        ref   = ancient(HAPS_DIR + "/{id}_haps.fasta"),
+        reads = lambda w: RAW_FASTQ_PATTERN.format(id=w.id, tech=w.tech),
+    output:
+        bam = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted.bam",
+        idx = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted.bam." + INDEX_EXT,
+    log:
+        ALN_DIR + "/{id}_{tech}/{id}_{tech}_map.log"
+    threads: THREADS
+    conda: "envs/minimap2.yaml"
+    wildcard_constraints:
+        id="[^/]+", tech="pacbio|nanopore"
+    params:
+        preset = lambda w: ("map-hifi" if w.tech == "pacbio" else "map-ont"),
+        idxflag = ("-c" if INDEX_KIND.upper() == "CSI" else ""),
+    shell:
+        r"""
+        set -euo pipefail
+        mkdir -p "$(dirname {output.bam})"
+
+        minimap2 -t {threads} -ax {params.preset} {input.ref} {input.reads} 2>>{log} \
+          | samtools sort -@ {threads} -o {output.bam} 2>>{log}
+
+        if [ -n "{params.idxflag}" ]; then
+          samtools index -@ {threads} -c {params.idxflag} {output.bam} 2>>{log}
+        else
+          samtools index -@ {threads} -c {output.bam} 2>>{log}
+        fi
+        """
+
+
+# =============================================================================
+# ---- Primary-only BAM (+ index)
+# =============================================================================
+rule make_primary_bam:
+    """Filter out secondary/supplementary alignments (samtools -F 0x900), then re-sort and index."""
+    input:
+        bam = f"{ALN_DIR}" + "/{id}_{tech}/{id}_{tech}_merged_sorted.bam"
+    output:
+        bam = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted_primary.bam",
+        idx = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted_primary.bam." + INDEX_EXT,
+    threads: THREADS
+    conda: "envs/minimap2.yaml"
+    params:
+        idxflag = ("-c" if INDEX_KIND.upper() == "CSI" else "")
+    shell:
+        r"""
+        set -euo pipefail
+        samtools view -@ {threads} -b -F 0x900 {input.bam} \
+          | samtools sort -@ {threads} -o {output.bam}
+        if [ -n "{params.idxflag}" ]; then
+          samtools index -@ {threads} {params.idxflag} {output.bam}
+        else
+          samtools index -@ {threads} {output.bam}
+        fi
+        """
+
+
+# =============================================================================
+# ---- Optional: run CloseRead; write a marker file so 'all' can depend on it
+# =============================================================================
+rule run_closeread:
+    """
+    Runs closeread-pipeline + closeread-plot for one (sample, tech) pair.
+    Now explicitly depends on the matching per-sample-per-tech customIG file
+    (produced by make_customIG above) so Snakemake always regenerates
+    customIG before CloseRead runs, instead of relying on it having been
+    built by hand beforehand.
+    """
+    input:
+        primary_bam = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted_primary.bam",
+        primary_idx = ALN_DIR + "/{id}_{tech}/{id}_{tech}_merged_sorted_primary.bam." + INDEX_EXT,
+        merged_fa   = HOME_DIR + "/assemblies/{id}_{tech}.merged.fasta",
+        pri_fa      = HOME_DIR + "/assemblies/{id}_{tech}.pri.fasta",
+        alt_fa      = HOME_DIR + "/assemblies/{id}_{tech}.alt.fasta",
+        customig    = CUSTOMIG_DIR + "/{id}_{tech}.customIG.txt",
+    output:
+        # Write the dummy where CloseRead expects to see it:
+        fq_dummy = HOME_DIR + "/raw_reads/{id}/{tech}/{id}_{tech}_merged.fastq",
+        ok = HOME_DIR + "/closeread_done/{id}_{tech}.ok",
+    wildcard_constraints:
+        id="[^/]+", tech="pacbio" #this did works for nanopore as well.
+    log:
+        HOME_DIR + "/closeread_logs/{id}_{tech}.log"
+    threads: THREADS
+    conda: "envs/closeread.yaml"
+    params:
+        species  = "{id}_{tech}",
+        fastqdir = CLOSEREAD_FASTQ_DIRNAME + "/{id}/{tech}",  # "raw_reads/{id}/{tech}"
+        customIG = CUSTOMIG_DIR,
+    shell:
+        r"""
+        mkdir -p "$(dirname {output.fq_dummy})" "{HOME_DIR}/closeread_done" "{HOME_DIR}/closeread_logs"
+        touch {output.fq_dummy}
+
+        set +e   # do NOT abort this rule just because one sub-step fails
+        status=0
+
+        closeread-pipeline \
+          --species "{params.species}" \
+          --home "{HOME_DIR}" \
+          --haploid False \
+          --fastqdir "{params.fastqdir}" \
+          --customIG "{params.customIG}" \
+          --t {threads} >>{log} 2>&1
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            echo "[WARN] closeread-pipeline exited $rc for {params.species}" >> {log}
+            status=1
+        fi
+
+        for gene in IGH IGK IGL TRA TRB TRG; do
+            closeread-plot --s "{params.species}" --g "$gene" --home "{HOME_DIR}" >>{log} 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then
+                echo "[WARN] closeread-plot --g $gene exited $rc for {params.species} (e.g. region not identified)" >> {log}
+                status=1
+            fi
+        done
+
+        if [ $status -eq 0 ]; then
+            date > {output.ok}
+        else
+            {{ date; echo "COMPLETED WITH WARNINGS - see {log}"; }} > {output.ok}
+        fi
+        """

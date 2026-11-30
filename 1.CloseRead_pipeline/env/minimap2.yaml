@@ -1,0 +1,17 @@
+name: minimap2
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+
+dependencies:
+  - python=3.10
+  - minimap2=2.25       # ONT/PB aligner with SIMD speedups
+  - samtools=1.14       # Full -@ multithreading support (view/sort/index)
+  - htslib=1.14         # Matches samtools 1.14 (BGZF, CRAM, etc.)
+  - pigz                # Parallel gzip for ultra-fast FASTQ decompression
+  - seqkit
+  # Needed by Extracting_flanking-regions.py
+  - biopython=1.84      # FASTA parsing (SeqIO)
+  - pyyaml               # reading flanking_genes.yaml
+  - ncbi-datasets-cli  # only needed if FLANKING_FASTA is not set (gene download step)

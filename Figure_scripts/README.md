@@ -32,7 +32,7 @@ mafft --version
 
 ## CDR1 and CDR2 bar charts
 
-[`CDR_barchart.ipynb`](CDR_barchart.ipynb) compares amino-acid and amino-acid-class frequencies for macaque and human TCR V segments. It uses the shared Python packages. Fresh CDR extraction also requires **ANARCII**.
+[`CDR_barchart.ipynb`](CDR_barchart.ipynb) compares amino-acid and amino-acid-class frequencies for macaque and human TCR V segments. It uses the shared Python packages. Fresh CDR extraction also requires **ANARCII** (https://github.com/oxpig/ANARCII).
 
 ```bash
 python -m pip install anarcii

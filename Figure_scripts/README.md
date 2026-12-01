@@ -1,6 +1,6 @@
 # Figure notebooks
 
-These notebooks generate T-cell receptor (TCR) figures from VDJ-Insights-format annotation reports. Edit the input and output paths in the first settings cell of each notebook. Relative paths are resolved from the notebook kernel’s working directory.
+These notebooks generate T-cell receptor (TCR) figures from VDJ-Insights-formated annotation reports. Edit the input and output paths in the first settings cell of each notebook. Relative paths are resolved from the notebook kernel’s working directory.
 
 ## Shared setup
 

@@ -4,7 +4,7 @@ Scripts and analyses used for macaque paper
 1. CloseRead_pipeline:
    This pipeline uses WGS assemblies and maps raw ONT/PacBio reads to these assemblies.
    Next, it identifies the IG or TCR region based on flanking genes.
-   For CloseRead analyses the script generates files needed to run the analyses, and runs CloseRead for PacBio reads.
+   For CloseRead (https://github.com/applied-phylo-lab/CloseRead_ig-assembly-eval) analyses the script generates files needed to run the analyses, and runs CloseRead for PacBio reads.
    More elaborate explanation is available in the designated README.
 2. Calculate coverage for genomic regions available at: https://github.com/SusanOtt/Region_coverage_graphs
 3. VDJ-Insights available at: https://github.com/BPRC-Bioinfo/VDJ-Insights

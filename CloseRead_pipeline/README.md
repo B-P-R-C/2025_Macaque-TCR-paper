@@ -1,6 +1,6 @@
-# CloseRead workflow for macaque IG and TCR assemblies
+# CloseRead pipeline for IG and TCR assemblies
 
-This Snakemake workflow evaluates immunoglobulin (IG) and T-cell receptor (TCR) loci in phased genome assemblies. It uses flanking genes to locate each locus, prepares the locus coordinates for CloseRead, and maps long reads to the merged haplotype assembly. CloseRead uses primary alignments to assess read coverage and identify potential assembly errors. The workflow also extracts the locus sequences and compares the two haplotypes with MAFFT.
+This Snakemake workflow evaluates immunoglobulin (IG) and T-cell receptor (TCR) loci in phased genome assemblies. It uses flanking genes to locate each locus, prepares the locus coordinates for CloseRead (https://github.com/applied-phylo-lab/CloseRead_ig-assembly-eval), and maps long reads to the merged haplotype assembly. CloseRead uses primary alignments to assess read coverage and identify potential assembly errors. The workflow also extracts the locus sequences and compares the two haplotypes with MAFFT.
 
 ## Run the workflow
 
@@ -81,7 +81,7 @@ Review the MAFFT alignments before using the plots in a report or paper. If you 
 
 ## MOXD2 download failure
 
-If NCBI Datasets fails to download `MOXD2` for `Macaca mulatta`, the flanking-region step can stop. If you have a local copy of the rhesus macaque reference FASTA for this gene, place it in `tmp/flanking_genes_Macaca_mulatta/` beside the scripts before rerunning Snakemake or the standalone extraction command. The script reuses a non-empty `MOXD2.fna` at that location.
+If NCBI Datasets fails to download `MOXD2` for `Macaca mulatta`, the flanking-region step can stop, which previously was available. A copy of the MOXD2 rhesus macaque reference FASTA is added in the MOXD-gene-Macaque folder, place it in `tmp/flanking_genes_Macaca_mulatta/` beside the scripts before rerunning Snakemake or the standalone extraction command. The script reuses a non-empty `MOXD2.fna` at that location. 
 
 ```bash
 mkdir -p tmp/flanking_genes_Macaca_mulatta
@@ -89,3 +89,5 @@ cp /path/to/MOXD2.fna tmp/flanking_genes_Macaca_mulatta/MOXD2.fna
 ```
 
 If you already have a combined flanking-gene FASTA for the configured panel, set `FLANKING_FASTA` in the Snakefile or pass `--flanking_fasta /path/to/all_genes.fna` to `Extracting_flanking-regions.py` to skip the download step.
+
+Another option is to add a different flanking gene within the flanking_genes.yaml.
